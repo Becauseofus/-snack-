@@ -120,9 +120,14 @@ export interface SaveData {
 }
 
 export const DRAGON_COIL_SECONDS = 7;
+export const ROBOT_MAGNET_SECONDS = 30;
+export const ROBOT_MAGNET_RANGE = 4;
+export const CANDY_FLIP_SECONDS = 0.82;
 
 export const SKIN_SKILLS: Partial<Record<SaveData['skin'], { name: string; cooldown: number }>> = {
     dragon: { name: '盘身', cooldown: 30 },
+    robot: { name: '磁吸牵引', cooldown: 30 },
+    candy: { name: '糖果翻身', cooldown: 30 },
     dufaxing: { name: '吐痰', cooldown: 20 },
 };
 

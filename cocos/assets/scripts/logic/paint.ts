@@ -230,7 +230,7 @@ function clipPolygon(pts: Pt[], w: number, h: number): Pt[] | null {
 }
 
 /** 环形世界里，一段几何需要复制到哪些平移位置才可能可见 */
-function wrapOffsets(box: { minX: number; minY: number; maxX: number; maxY: number }, w: number, h: number, zen: boolean): Pt[] {
+export function wrapOffsets(box: { minX: number; minY: number; maxX: number; maxY: number }, w: number, h: number, zen: boolean): Pt[] {
     if (!zen) return [[0, 0]];
     const kx0 = Math.ceil(-box.maxX / w);
     const kx1 = Math.floor((w - box.minX) / w);
@@ -598,7 +598,7 @@ function hashOf(s: string): number {
     return h;
 }
 
-function paintFood(cmds: DrawCmd[], x: number, y: number, kind: FoodKind, cell: number, clock: number, blink: boolean): void {
+export function paintFood(cmds: DrawCmd[], x: number, y: number, kind: FoodKind, cell: number, clock: number, blink: boolean): void {
     const l = 0.3 * cell * (1 + 0.07 * Math.sin(4 * clock + (hashOf(kind) % 5)));
     const [main, hi, dark] = FOOD_STYLE[kind];
     cmds.push(circle(x, y, 2.15 * l, undefined, main, 1));
@@ -706,14 +706,15 @@ export function paintField(input: PaintInput): FieldFrame {
     }
 
     if (!input.hideSkills) cmds.push(...paintSpits(world.spits, cell, rows));
-    if (world.berry) {
+    if (world.berry && !world.magnetPulls.some(pull => pull.kind === 'berry')) {
         const p = cellCenter(world.berry[0], world.berry[1], cell, rows);
         paintFood(cmds, p[0], p[1], 'berry', cell, clock, false);
     }
-    if (world.special) {
-        const p = cellCenter(world.special.x, world.special.y, cell, rows);
-        const blink = world.special.ttl < 2.2 && Math.floor(8 * clock) % 2 === 0;
-        paintFood(cmds, p[0], p[1], world.special.kind, cell, clock, blink);
+    const special = world.special;
+    if (special && !world.magnetPulls.some(pull => pull.kind === special.kind)) {
+        const p = cellCenter(special.x, special.y, cell, rows);
+        const blink = special.ttl < 2.2 && Math.floor(8 * clock) % 2 === 0;
+        paintFood(cmds, p[0], p[1], special.kind, cell, clock, blink);
     }
 
     const geo = input.hideSnake ? null : snakePolylines(world, input.lead, cell, cols, rows, input.pulse);

@@ -1,6 +1,6 @@
 /** 格子规则。与 Python 版 SnakeWorld 对齐。 */
 
-import { DRAGON_COIL_SECONDS, FOOD_SCORE, type FoodKind, type Mode, MODES, SKIN_SKILLS, type SaveData } from './config';
+import { CANDY_FLIP_SECONDS, DRAGON_COIL_SECONDS, FOOD_SCORE, type FoodKind, type Mode, MODES, ROBOT_MAGNET_RANGE, ROBOT_MAGNET_SECONDS, SKIN_SKILLS, type SaveData } from './config';
 import { dragonCoilPose, dragonCoilTouches, type DragonCoilPose } from './dragonCoil';
 
 export type Cell = [number, number];
@@ -18,6 +18,7 @@ export interface WorldEvent {
     y?: number;
     kind?: FoodKind;
     amount?: number;
+    magnet?: boolean;
 }
 
 export interface Motion {
@@ -36,6 +37,16 @@ export interface SpecialFood {
     kind: FoodKind;
     ttl: number;
 }
+
+interface MagnetPull {
+    x: number;
+    y: number;
+    kind: FoodKind;
+    elapsed: number;
+    duration: number;
+}
+
+const MAGNET_PULL_SECONDS = 0.28;
 
 export interface Spit {
     x: number; y: number; vx: number; vy: number; armed: boolean;
@@ -92,6 +103,9 @@ export class SnakeWorld {
     deathFace: Dir = [1, 0];
     deathGrow = false;
     dragonCoilLeft = 0;
+    robotMagnetLeft = 0;
+    candyFlipLeft = 0;
+    magnetPulls: MagnetPull[] = [];
     skillCooldowns: Partial<Record<SaveData['skin'], number>> = {};
     spits: Spit[] = [];
 
@@ -126,6 +140,8 @@ export class SnakeWorld {
         this.deathFace = [1, 0];
         this.deathGrow = false;
         this.dragonCoilLeft = 0;
+        this.stopRobotMagnet();
+        this.candyFlipLeft = 0;
         this.skillCooldowns = {};
         this.spits = [];
         this.spawnBerry();
@@ -140,7 +156,8 @@ export class SnakeWorld {
         if (!DIRS.some((d) => sameDir(d, next))) {
             return false;
         }
-        const last = this.queue.length ? this.queue[this.queue.length - 1] : this.direction;
+        const last = this.queue.length ? this.queue[this.queue.length - 1] :
+            this.candyFlipLeft > 0 ? this.candyExitDirection() : this.direction;
         if (sameDir(next, last) || (next[0] === -last[0] && next[1] === -last[1])) {
             return false;
         }
@@ -161,6 +178,19 @@ export class SnakeWorld {
             this.skillCooldowns[skin] = skill.cooldown;
             return true;
         }
+        if (skin === 'robot') {
+            if (this.robotMagnetLeft > 0) return false;
+            this.robotMagnetLeft = ROBOT_MAGNET_SECONDS;
+            this.skillCooldowns[skin] = ROBOT_MAGNET_SECONDS + skill.cooldown;
+            return true;
+        }
+        if (skin === 'candy') {
+            if (this.snake.length < 2 || this.candyFlipLeft > 0) return false;
+            this.candyFlipLeft = CANDY_FLIP_SECONDS;
+            this.queue.length = 0;
+            this.skillCooldowns[skin] = skill.cooldown;
+            return true;
+        }
         if (skin !== 'dufaxing') return false;
         const [mx, my] = mouth ?? this.snake[0];
         const x = Math.max(-0.2, Math.min(this.cols - 0.8, mx));
@@ -176,6 +206,68 @@ export class SnakeWorld {
         const [dx, dy] = this.alive ? this.direction : this.deathFace;
         const distance = this.alive ? lead : 1;
         return [x + dx * distance, y + dy * distance];
+    }
+
+    candyExitDirection(): Dir {
+        const tail = this.snake[this.snake.length - 1];
+        const neighbor = this.snake[this.snake.length - 2];
+        const dx = tail[0] - neighbor[0];
+        const dy = tail[1] - neighbor[1];
+        // The tail may span the zen seam. Its outward heading is one cell away.
+        return this.mode === 'zen'
+            ? [dx - this.cols * Math.round(dx / this.cols), dy - this.rows * Math.round(dy / this.rows)]
+            : [dx, dy];
+    }
+
+    finishCandyFlip(): void {
+        if (this.candyFlipLeft === 0) return;
+        this.direction = this.candyExitDirection();
+        this.snake.reverse();
+        this.candyFlipLeft = 0;
+        this.consumeTurn();
+    }
+
+    stopRobotMagnet(): void {
+        if (this.robotMagnetLeft > 0) this.skillCooldowns.robot = SKIN_SKILLS.robot!.cooldown;
+        this.robotMagnetLeft = 0;
+        this.magnetPulls = [];
+    }
+
+    private magnetOffset(x: number, y: number, head: Cell): Cell {
+        const dx = head[0] - x;
+        const dy = head[1] - y;
+        return this.mode === 'zen'
+            ? [dx - this.cols * Math.round(dx / this.cols), dy - this.rows * Math.round(dy / this.rows)]
+            : [dx, dy];
+    }
+
+    magnetFruitPosition(pull: MagnetPull, head: Cell, t: number): Cell {
+        const [dx, dy] = this.magnetOffset(pull.x, pull.y, head);
+        const travel = t * t;
+        const bend = 0.24 * Math.sin(Math.PI * travel);
+        return [pull.x + dx * travel - dy * bend, pull.y + dy * travel + dx * bend];
+    }
+
+    private tickRobotMagnet(dt: number, lead: number, events: WorldEvent[]): void {
+        if (this.robotMagnetLeft === 0) return;
+        const head = this.headAt(lead);
+        for (const pull of this.magnetPulls.slice()) {
+            pull.elapsed += dt;
+            if (pull.elapsed + 1e-9 < pull.duration) continue;
+            this.award(pull.kind, events, head[0], head[1], true);
+            this.pendingGrow += pull.kind === 'star' ? 2 : 1;
+        }
+
+        this.robotMagnetLeft = this.robotMagnetLeft <= dt + 1e-9 ? 0 : this.robotMagnetLeft - dt;
+        if (this.robotMagnetLeft === 0) return;
+        const beginPull = (x: number, y: number, kind: FoodKind): void => {
+            if (this.magnetPulls.some(pull => pull.kind === kind)) return;
+            const [dx, dy] = this.magnetOffset(x, y, head);
+            if (Math.hypot(dx, dy) > ROBOT_MAGNET_RANGE) return;
+            this.magnetPulls.push({ x, y, kind, elapsed: 0, duration: Math.min(MAGNET_PULL_SECONDS, this.robotMagnetLeft) });
+        };
+        if (this.berry) beginPull(this.berry[0], this.berry[1], 'berry');
+        if (this.special) beginPull(this.special.x, this.special.y, this.special.kind);
     }
 
     coilPose(lead: number): DragonCoilPose {
@@ -222,12 +314,15 @@ export class SnakeWorld {
         if (!this.alive || this.won || !Number.isFinite(dt) || dt <= 0) return [];
         // Repeated frame deltas can leave a rounding residue at the exact end time.
         this.dragonCoilLeft = this.dragonCoilLeft <= dt + 1e-9 ? 0 : this.dragonCoilLeft - dt;
+        if (this.candyFlipLeft > dt + 1e-9) this.candyFlipLeft -= dt;
+        else this.finishCandyFlip();
         for (const skin of Object.keys(this.skillCooldowns) as SaveData['skin'][]) {
             const left = this.skillCooldowns[skin]! - dt;
             this.skillCooldowns[skin] = left <= 1e-9 ? 0 : left;
         }
         const pose = this.dragonCoilLeft > 0 ? this.coilPose(lead) : null;
         const events = pose ? this.collectCoilFood(pose) : [];
+        this.tickRobotMagnet(dt, lead, events);
         if (!this.spits.length) return events;
         // Small substeps prevent a moving ball from passing through the head.
         const count = Math.ceil(dt / 0.05), step = dt / count;
@@ -278,13 +373,14 @@ export class SnakeWorld {
     }
 
     step(): WorldEvent[] {
-        if (!this.alive || this.won) {
+        if (!this.alive || this.won || this.candyFlipLeft > 0) {
             return [];
         }
         const m = this.motion();
         if (m.fatal) {
             this.alive = false;
             this.dragonCoilLeft = 0;
+            this.stopRobotMagnet();
             this.deathFace = m.dir;
             this.deathGrow = m.will_grow;
             return [{ type: 'die', x: m.nx, y: m.ny }];
@@ -309,6 +405,7 @@ export class SnakeWorld {
         }
         if (this.won) {
             this.dragonCoilLeft = 0;
+            this.stopRobotMagnet();
             events.push({ type: 'win' });
         }
         return events;
@@ -321,12 +418,13 @@ export class SnakeWorld {
         if (this.slowLeft > 0) {
             this.slowLeft = Math.max(0, this.slowLeft - dt);
         }
-        if (this.special) {
-            const ttl = this.special.ttl - dt;
+        const special = this.special;
+        if (special && !this.magnetPulls.some(pull => pull.kind === special.kind)) {
+            const ttl = special.ttl - dt;
             if (ttl <= 0) {
                 this.special = null;
             } else {
-                this.special = { ...this.special, ttl };
+                this.special = { ...special, ttl };
             }
         }
     }
@@ -351,7 +449,8 @@ export class SnakeWorld {
         return null;
     }
 
-    private award(kind: FoodKind, events: WorldEvent[], x: number, y: number): void {
+    private award(kind: FoodKind, events: WorldEvent[], x: number, y: number, magnet = false): void {
+        if (this.magnetPulls.length) this.magnetPulls = this.magnetPulls.filter(pull => pull.kind !== kind);
         if (kind === 'berry') {
             this.berry = null;
         } else {
@@ -372,7 +471,9 @@ export class SnakeWorld {
             this.mult = 2;
             this.multLeft = 3;
         }
-        events.push({ type: 'eat', kind, x, y, amount: gained });
+        const event: WorldEvent = { type: 'eat', kind, x, y, amount: gained };
+        if (magnet) event.magnet = true;
+        events.push(event);
     }
 
     private freeCells(): Cell[] {

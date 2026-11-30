@@ -40,14 +40,24 @@ const pack=JSON.parse(fs.readFileSync(packPath));
 for (const [skin, uuid] of [
   ['dufaxing', 'ddfa0109-0000-4000-8000-000000000001'],
   ['dragon-coil', '426ad776-cc30-4de2-a7ed-e10caa240e2b'],
+  ['robot-magnet-fx', 'b76d1741-01e3-4976-94b2-39ffa4993128'],
+  ['robot-magnet-trail', '7d34ce8d-b65b-4332-8058-6490cab35717'],
+  ['candy-flip-morph', '0d962c78-5d59-4e4a-82e7-2abe74048282'],
+  ['candy-flip-sprinkles', '0b92fc35-f1b9-41c8-9b9a-ce64956d440a'],
 ]) {
   const imagePath = `skins/${skin}`;
   const imageType = config.types.indexOf('cc.ImageAsset');
   const textureType = config.types.indexOf('cc.Texture2D');
-  const paths = Object.values(config.paths);
-  const hasImage = paths.some(([name, type]) => name === imagePath && type === imageType);
-  const hasTexture = paths.some(([name, type]) => name === `${imagePath}/texture` && type === textureType);
-  if (hasImage && hasTexture) continue;
+  const paths = Object.entries(config.paths);
+  const image = paths.find(([, [name, type]]) => name === imagePath && type === imageType);
+  const hasImage = Boolean(image);
+  const hasTexture = paths.some(([, [name, type]]) => name === `${imagePath}/texture` && type === textureType);
+  if (hasImage && hasTexture) {
+    const id = config.uuids[image[0]];
+    const nativeFile = path.join(root, 'native', id.slice(0, 2), `${id}.png`);
+    if (fs.existsSync(nativeFile)) fs.copyFileSync(`cocos/assets/resources/${imagePath}.png`, nativeFile);
+    continue;
+  }
   if (hasImage || hasTexture) throw Error(`Incomplete runtime registration for ${imagePath}`);
 
   const index = config.uuids.length;
@@ -64,5 +74,5 @@ for (const [skin, uuid] of [
   fs.copyFileSync(`cocos/assets/resources/${imagePath}.png`, path.join(root, 'native', prefix, `${uuid}.png`));
 }
 fs.writeFileSync(packPath,JSON.stringify(pack));fs.writeFileSync(configPath,JSON.stringify(config));
-fs.writeFileSync(path.join(stage,'LOCAL-BUILD.txt'),'Codex local build: 龙技能试行\r\nSource branch: codex-work\r\nBase runtime: Cocos 3.8.6 / 1.0.9\r\n');
+fs.writeFileSync(path.join(stage,'LOCAL-BUILD.txt'),'Codex local build: 草莓糖果蛇 · 糖果翻身\r\nSource branch: codex-work\r\nBase runtime: Cocos 3.8.6 / 1.0.9\r\n');
 console.log('Staged source build: '+stage);

@@ -32,8 +32,10 @@ import {
 import {
     BERRY,
     BODY_A,
+    CANDY_FLIP_SECONDS,
     CYAN,
     defaultSave,
+    ROBOT_MAGNET_SECONDS,
     SKIN_SKILLS,
     fpsToEngine,
     sanitizeFps,
@@ -55,7 +57,7 @@ import {
 import { FX } from './logic/fx';
 import { displayStatus, parseNativeDisplay, pickSavedWindow, windowChoices, type DisplayChoice, type NativeDisplay } from './logic/display';
 import { layoutChrome, measure, type Chrome, type LabelSpec, type ButtonSpec, type SettingsTab, type UiModel } from './logic/layout';
-import { skinBodyTiles, skinHeadSize, skinHeadPosition, mascotGeometry, paintMascot, paintSpits, type SnakeGeometry, snakePolylines, cellCenter, makeStars, paintBackground, paintField, type DrawCmd, type Star } from './logic/paint';
+import { skinBodyTiles, skinHeadSize, skinHeadPosition, mascotGeometry, paintMascot, paintSpits, type SnakeGeometry, snakePolylines, cellCenter, makeStars, paintBackground, paintField, paintFood, wrapOffsets, type DrawCmd, type Star } from './logic/paint';
 import { SnakeWorld, type WorldEvent } from './logic/SnakeWorld';
 import { toneAvailable, Tones } from './logic/tones';
 
@@ -64,6 +66,8 @@ const { ccclass } = _decorator;
 const FONT = 'Microsoft YaHei, PingFang SC, Noto Sans SC, WenQuanYi Micro Hei, sans-serif';
 const SOUND_KEYS = ['eat', 'star', 'slow', 'mult', 'die', 'start', 'pause', 'record'] as const;
 const POPUP_POOL = 6;
+const MAGNET_FLASH_SECONDS = 0.24;
+const CANDY_TRAVEL_SECONDS = 0.28;
 // 速度条已移除，节奏固定；禅意/挑战由模式自行修正
 const GAME_SPEED = 5;
 
@@ -169,6 +173,16 @@ export class GameApp extends Component {
     private dragonLayer: Node | null = null;
     private coilNodes: Node[] = [];
     private coilFrames: SpriteFrame[] = [];
+    private candyMorphFrames: SpriteFrame[] = [];
+    private candySprinkleFrames: SpriteFrame[] = [];
+    private candyFlipLayer: Node | null = null;
+    private candyFlipSprites: Sprite[] = [];
+    private magnetRingNodes: Sprite[] = [];
+    private magnetTrailNodes: Sprite[] = [];
+    private magnetFrames: SpriteFrame[] = [];
+    private magnetTrail: SpriteFrame | null = null;
+    private magnetFood: Graphics | null = null;
+    private magnetFlash = 0;
     private clips = new Map<string, AudioClip>();
     private audio: AudioSource | null = null;
     private soundAvailable = false;
@@ -281,20 +295,33 @@ export class GameApp extends Component {
                 }
             });
         }
-        resources.load('skins/dragon-coil/texture', Texture2D, (err, texture) => {
-            if (err) { console.error('Dragon coil load failed', err); return; }
-            const tile = 448;
-            for (let index = 0; index < 9; index++) {
-                const frame = new SpriteFrame();
-                frame.texture = texture;
-                frame.rect = new Rect(index % 3 * tile, Math.floor(index / 3) * tile, tile, tile);
-                this.coilFrames.push(frame);
-            }
+        this.loadEffectFrames('dragon-coil', this.coilFrames);
+        this.loadEffectFrames('candy-flip-morph', this.candyMorphFrames);
+        this.loadEffectFrames('candy-flip-sprinkles', this.candySprinkleFrames);
+        this.loadEffectFrames('robot-magnet-fx', this.magnetFrames);
+        resources.load('skins/robot-magnet-trail/texture', Texture2D, (err, texture) => {
+            if (err) { console.error('Robot magnet trail load failed', err); return; }
+            const frame = new SpriteFrame();
+            frame.texture = texture;
+            this.magnetTrail = frame;
         });
         input.on(Input.EventType.KEY_DOWN, this.onKey, this);
         view.on('canvas-resize', this.onResize, this);
         game.on(Game.EVENT_HIDE, this.onHide, this);
         this.preventBrowserScroll();
+    }
+
+    private loadEffectFrames(name: string, frames: SpriteFrame[]): void {
+        resources.load(`skins/${name}/texture`, Texture2D, (err, texture) => {
+            if (err) { console.error('Effect load failed: ' + name, err); return; }
+            const tile = 448;
+            for (let index = 0; index < 9; index++) {
+                const frame = new SpriteFrame();
+                frame.texture = texture;
+                frame.rect = new Rect(index % 3 * tile, Math.floor(index / 3) * tile, tile, tile);
+                frames.push(frame);
+            }
+        });
     }
 
     onDestroy(): void {
@@ -323,7 +350,8 @@ export class GameApp extends Component {
         const world = this.world;
 
         if (this.phase === 'playing' && !frozen && world) {
-            this.acc += d;
+            this.magnetFlash = Math.max(0, this.magnetFlash - d);
+            this.acc += world.candyFlipLeft > 0 ? 0 : d;
             const interval = intervalMs(GAME_SPEED, world.mode, world.eaten, world.slowLeft) / 1000;
             let guard = 0;
             while (this.acc >= interval && guard < 4 && this.phase === 'playing') {
@@ -340,7 +368,7 @@ export class GameApp extends Component {
             this.dieLeft -= d;
             this.acc = 0;
             if (this.dieLeft <= 0) this.enterOver();
-        } else if (!world?.dragonCoilLeft) {
+        } else if (!world?.dragonCoilLeft && !world?.robotMagnetLeft && !this.magnetFlash) {
             this.acc = 0;
         }
 
@@ -394,6 +422,27 @@ export class GameApp extends Component {
         const skillNode = makeNode('skill-projectiles');
         this.fieldNode.addChild(skillNode);
         this.skillGraphics = skillNode.addComponent(Graphics);
+        // Four copies cover a corner crossing in zen mode, with up to two fruits in flight.
+        for (const [name, sprites, count] of [
+            ['magnet-ring', this.magnetRingNodes, 4],
+            ['magnet-trail', this.magnetTrailNodes, 8],
+        ] as const) {
+            for (let i = 0; i < count; i++) {
+                const node = makeNode(name);
+                node.active = false;
+                node.addComponent(UITransform);
+                const sprite = node.addComponent(Sprite);
+                sprite.sizeMode = Sprite.SizeMode.CUSTOM;
+                sprites.push(sprite);
+                this.fieldNode.addChild(node);
+            }
+        }
+        const magnetFood = makeNode('magnet-food');
+        this.fieldNode.addChild(magnetFood);
+        this.magnetFood = magnetFood.addComponent(Graphics);
+        this.candyFlipLayer = makeNode('candy-flip');
+        this.candyFlipLayer.active = false;
+        this.fieldNode.addChild(this.candyFlipLayer);
         const cardNode = makeNode('field-cards');
         this.fieldNode.addChild(cardNode);
         this.fieldCards = cardNode.addComponent(Graphics);
@@ -462,7 +511,14 @@ export class GameApp extends Component {
             const active = Math.ceil(world.dragonCoilLeft);
             const cooldown = Math.ceil(world.skillCooldowns.dragon ?? 0);
             buff.push(active > 0 ? `盘身 ${active}s` : cooldown > 0 ? `盘身冷却 ${cooldown}s` : '盘身 · 空格释放');
-        } else if (world && skill && this.save.skin !== 'dragon') {
+        } else if (world?.alive && !world.won && this.save.skin === 'robot' && skill) {
+            const active = Math.ceil(world.robotMagnetLeft);
+            const cooldown = Math.ceil((world.skillCooldowns.robot ?? 0) - 1e-9);
+            buff.push(active > 0 ? `${skill.name} ${active}s` : cooldown > 0 ? `${skill.name}冷却 ${cooldown}s` : `${skill.name} · 空格释放`);
+        } else if (world?.alive && !world.won && this.save.skin === 'candy' && skill) {
+            const left = Math.max(0, Math.ceil((world.skillCooldowns.candy ?? 0) - 1e-9));
+            buff.push(world.candyFlipLeft > 0 ? '糖果翻身中' : left > 0 ? `${skill.name}冷却 ${left}s` : `${skill.name} · 空格释放`);
+        } else if (world && skill && this.save.skin === 'dufaxing') {
             const left = Math.ceil(world.skillCooldowns[this.save.skin] ?? 0);
             buff.push(skill.name + (left > 0 ? ' ' + left + 's' : ' · 空格释放'));
         }
@@ -636,7 +692,8 @@ export class GameApp extends Component {
         }
 
         const world = this.world;
-        const interpolating = this.phase === 'playing' || (this.phase === 'paused' && world?.dragonCoilLeft);
+        const interpolating = this.phase === 'playing' || (this.phase === 'paused' &&
+            (world?.dragonCoilLeft || world?.robotMagnetLeft || this.magnetFlash));
         const lead = world && interpolating ? this.movementLead(world) : 0;
 
         const out = paintField({
@@ -658,14 +715,80 @@ export class GameApp extends Component {
         this.paintOps(this.fieldDyn!, out.cmds);
         this.drawDragon(lead);
         this.paintOps(this.skillGraphics!, paintSpits(this.phase === 'menu' ? [] : this.world?.spits ?? [], f.cell, f.rows));
+        this.drawRobotMagnet(lead);
         this.drawSkinPreview(lay);
         this.syncPopups(out.popups);
+    }
+
+    private drawRobotMagnet(lead: number): void {
+        const world = this.world;
+        if (!world?.alive || world.won || this.phase === 'menu' || this.save.skin !== 'robot' ||
+            (!world.robotMagnetLeft && !this.magnetFlash)) {
+            for (const sprite of this.magnetRingNodes) sprite.node.active = false;
+            for (const sprite of this.magnetTrailNodes) sprite.node.active = false;
+            this.magnetFood!.clear();
+            return;
+        }
+
+        const { cell, rows, w, h } = this.grid;
+        const zen = world.mode === 'zen';
+        const head = world.headAt(lead);
+        const [hx, hy] = cellCenter(head[0], head[1], cell, rows);
+        const age = ROBOT_MAGNET_SECONDS - world.robotMagnetLeft;
+        const pull = world.magnetPulls[0];
+        let frameIndex = 1;
+        if (this.magnetFlash > 0) frameIndex = 8 - Math.min(2, Math.ceil(3 * this.magnetFlash / MAGNET_FLASH_SECONDS) - 1);
+        else if (pull && pull.elapsed > 0) frameIndex = 3 + Math.min(2, Math.floor(3 * pull.elapsed / pull.duration));
+        else if (age < 0.24) frameIndex = Math.floor(age / 0.08);
+        else if (world.robotMagnetLeft < 0.16) frameIndex = world.robotMagnetLeft > 0.08 ? 7 : 8;
+        const frame = this.magnetFrames[frameIndex];
+        const ringSize = 3.15 * cell;
+        const radius = ringSize / 2;
+        const ringOffsets = frame ? wrapOffsets({ minX: hx - radius, minY: hy - radius, maxX: hx + radius, maxY: hy + radius }, w, h, zen) : [];
+        for (let i = 0; i < this.magnetRingNodes.length; i++) {
+            const sprite = this.magnetRingNodes[i];
+            const offset = ringOffsets[i];
+            sprite.node.active = !!offset;
+            if (!offset) continue;
+            sprite.spriteFrame = frame;
+            sprite.color = colorOf(frameIndex === 1 && age >= 0.24 ? '#ffffff99' : '#ffffff');
+            sprite.node.setPosition(hx + offset[0], hy + offset[1]);
+            sprite.node.getComponent(UITransform)!.setContentSize(ringSize, ringSize);
+        }
+
+        let trailIndex = 0;
+        const food: DrawCmd[] = [];
+        for (const fruit of world.magnetPulls) {
+            const t = fruit.elapsed / fruit.duration;
+            const [x, y] = cellCenter(...world.magnetFruitPosition(fruit, head, t), cell, rows);
+            const [backX, backY] = cellCenter(...world.magnetFruitPosition(fruit, head, Math.max(0, t - 0.4)), cell, rows);
+            const trailLength = Math.hypot(x - backX, y - backY);
+            const foodSize = cell * (1 - 0.45 * t);
+            const pad = 0.75 * cell;
+            const offsets = wrapOffsets({ minX: Math.min(x, backX) - pad, minY: Math.min(y, backY) - pad,
+                maxX: Math.max(x, backX) + pad, maxY: Math.max(y, backY) + pad }, w, h, zen);
+            for (const [dx, dy] of offsets) {
+                if (this.magnetTrail && trailLength > 1) {
+                    const sprite = this.magnetTrailNodes[trailIndex++];
+                    sprite.node.active = true;
+                    sprite.spriteFrame = this.magnetTrail;
+                    sprite.node.setPosition((x + backX) * 0.5 + dx, (y + backY) * 0.5 + dy);
+                    sprite.node.angle = Math.atan2(backY - y, backX - x) * 180 / Math.PI;
+                    sprite.node.getComponent(UITransform)!.setContentSize(trailLength, 0.46 * cell);
+                }
+                paintFood(food, x + dx, y + dy, fruit.kind, foodSize, this.clock, false);
+            }
+        }
+        for (let i = trailIndex; i < this.magnetTrailNodes.length; i++) this.magnetTrailNodes[i].node.active = false;
+        this.paintOps(this.magnetFood!, food);
     }
 
     private drawDragon(lead: number): void {
         const active = this.skinFrames.has(this.save.skin);
         const world = this.world;
         const coiled = active && world && this.save.skin === 'dragon' && world.dragonCoilLeft > 0;
+        const flipping = active && this.phase !== 'menu' && this.save.skin === 'candy' && world && world.candyFlipLeft > 0;
+        if (this.candyFlipLayer) this.candyFlipLayer.active = !!flipping;
         this.dragonLayer!.active = active && !coiled;
         if (!coiled) for (const node of this.coilNodes) node.active = false;
         if (!active) return;
@@ -686,7 +809,65 @@ export class GameApp extends Component {
         }
         const menu = this.phase === 'menu' || !world;
         const geo = menu ? mascotGeometry(g.w, g.h, g.cell, this.clock) : snakePolylines(world, lead, g.cell, g.cols, g.rows);
-        this.renderDragon(this.dragonLayer!, this.dragonNodes, geo, {...g, cell: menu ? Math.max(16, Math.min(g.cell, 34)) : g.cell}, !menu && world.mode === 'zen');
+        const morphing = flipping && CANDY_FLIP_SECONDS - world.candyFlipLeft >= CANDY_TRAVEL_SECONDS;
+        this.renderDragon(this.dragonLayer!, this.dragonNodes, geo, {...g, cell: menu ? Math.max(16, Math.min(g.cell, 34)) : g.cell}, !menu && world.mode === 'zen', morphing);
+        if (flipping) this.drawCandyFlip(geo, world, morphing);
+    }
+
+    private drawCandyFlip(geo: SnakeGeometry, world: SnakeWorld, morphing: boolean): void {
+        const layer = this.candyFlipLayer!;
+        const { cell, w, h, rows } = this.grid;
+        const zen = world.mode === 'zen';
+        const elapsed = CANDY_FLIP_SECONDS - world.candyFlipLeft;
+        let used = 0;
+        const place = (frame: SpriteFrame, x: number, y: number, size: number, angle = 0, anchorY = 0.5): void => {
+            const box = { minX: x - size, maxX: x + size, minY: y - size, maxY: y + size };
+            for (const [dx, dy] of wrapOffsets(box, w, h, zen)) {
+                let sprite = this.candyFlipSprites[used++];
+                if (!sprite) {
+                    const node = makeNode('candy-flip-sprite');
+                    node.addComponent(UITransform);
+                    sprite = node.addComponent(Sprite);
+                    sprite.sizeMode = Sprite.SizeMode.CUSTOM;
+                    this.candyFlipSprites.push(sprite);
+                    layer.addChild(node);
+                }
+                sprite.spriteFrame = frame;
+                sprite.node.setPosition(x + dx, y + dy);
+                sprite.node.angle = angle;
+                const transform = sprite.node.getComponent(UITransform)!;
+                transform.setAnchorPoint(0.5, anchorY);
+                transform.setContentSize(size, size);
+                sprite.node.active = true;
+            }
+        };
+
+        const tail = world.snake[world.snake.length - 1];
+        const [tailX, tailY] = cellCenter(tail[0], tail[1], cell, rows);
+        if (morphing) {
+            const progress = (elapsed - CANDY_TRAVEL_SECONDS) / (CANDY_FLIP_SECONDS - CANDY_TRAVEL_SECONDS);
+            const index = Math.min(8, Math.floor(9 * progress));
+            const [dx, dy] = world.candyExitDirection();
+            for (const [x, y, fx, fy, frame] of [
+                [geo.head.x, geo.head.y, ...geo.head.face, 8 - index],
+                [tailX, tailY, dx, -dy, index],
+            ]) {
+                // The atlas shares a fixed base 16 pixels above the bottom of every tile.
+                const inset = (0.95 - 0.13 * frame / 8) * cell;
+                place(this.candyMorphFrames[frame], x - fx * inset, y - fy * inset, 1.9 * cell,
+                    Math.atan2(fy, fx) * 180 / Math.PI - 90, 16 / 448);
+            }
+            const spark = this.candySprinkleFrames[Math.min(8, 4 + Math.floor(5 * progress))];
+            place(spark, tailX, tailY, 2.35 * cell);
+            place(spark, geo.head.x, geo.head.y, 1.75 * cell);
+        } else {
+            const path = geo.runs[0]?.pts;
+            const progress = elapsed / CANDY_TRAVEL_SECONDS;
+            const point = path?.[Math.floor(progress * (path.length - 1))];
+            const spark = this.candySprinkleFrames[Math.min(3, Math.floor(4 * progress))];
+            place(spark, point?.[0] ?? tailX, point?.[1] ?? tailY, 1.85 * cell, 110 * progress);
+        }
+        for (let i = used; i < this.candyFlipSprites.length; i++) this.candyFlipSprites[i].node.active = false;
     }
 
     private drawSkinPreview(lay: Chrome): void {
@@ -706,7 +887,7 @@ export class GameApp extends Component {
         }
     }
 
-    private renderDragon(layer: Node, nodes: Node[], geo: SnakeGeometry, g: {w: number; h: number; cell: number}, wrap: boolean): void {
+    private renderDragon(layer: Node, nodes: Node[], geo: SnakeGeometry, g: {w: number; h: number; cell: number}, wrap: boolean, morphing = false): void {
         let used = 0;
         const place = (x: number, y: number, angle: number, frame: number, w: number, h: number, wrapX = true, wrapY = true, opacity = 255): void => {
             const offsets = wrap ? [-1, 0, 1] : [0];
@@ -766,13 +947,14 @@ export class GameApp extends Component {
         const bodyLength = bodyWidth * frames[1].rect.height / frames[1].rect.width;
         for (const run of geo.runs) {
             // Reserve the entire tail footprint: never draw rectangular body tiles under it.
-            const tailLength = Math.min(bodyWidth * frames[2].rect.height / frames[2].rect.width, run.total * 0.45);
-            const blendLength = Math.min(g.cell * 0.45, tailLength * 0.25);
+            const tailLength = morphing ? Math.min(0.82 * g.cell, run.total) : Math.min(bodyWidth * frames[2].rect.height / frames[2].rect.width, run.total * 0.45);
+            const blendLength = morphing ? 0 : Math.min(g.cell * 0.45, tailLength * 0.25);
             const tiles = skinBodyTiles(run.pts, bodyLength, tailLength - blendLength);
             for (let i = tiles.length - 1; i >= 0; i--) {
                 const t = tiles[i];
                 place(t.x, t.y, t.angle, 1, bodyWidth, t.chord + 0.6);
             }
+            if (morphing) continue;
             const tailTiles = skinBodyTiles(run.pts, tailLength / 24, 0, Math.max(0, run.total - tailLength));
             for (let i = Math.min(23, tailTiles.length - 1); i >= 0; i--) {
                 const t = tailTiles[i];
@@ -785,7 +967,7 @@ export class GameApp extends Component {
         if (this.save.skin === 'dufaxing') headSize.w = headSize.h * frames[0].rect.width / frames[0].rect.height;
         const horizontal = Math.abs(geo.head.face[0]) >= Math.abs(geo.head.face[1]);
         const headPos = wrap ? skinHeadPosition(geo.head.x, geo.head.y, geo.head.face, g.cell, g.w, g.h) : [geo.head.x, geo.head.y];
-        place(headPos[0], headPos[1], Math.atan2(geo.head.face[1], geo.head.face[0])*180/Math.PI-90, 0, headSize.w, headSize.h, horizontal, !horizontal);
+        if (!morphing) place(headPos[0], headPos[1], Math.atan2(geo.head.face[1], geo.head.face[0])*180/Math.PI-90, 0, headSize.w, headSize.h, horizontal, !horizontal);
         for (let i = used; i < nodes.length; i++) nodes[i].active = false;
     }
 
@@ -1119,6 +1301,14 @@ export class GameApp extends Component {
             this.castDragonCoil();
             return;
         }
+        if (id === 'robot-magnet') {
+            this.castRobotMagnet();
+            return;
+        }
+        if (id === 'candy-flip') {
+            this.castCandyFlip();
+            return;
+        }
         if (id.indexOf('mode-') === 0) {
             this.selectMode(id.slice(5) as Mode);
             return;
@@ -1147,6 +1337,11 @@ export class GameApp extends Component {
         if (['skin-classic', 'skin-dragon', 'skin-robot', 'skin-candy', 'skin-dufaxing'].includes(id)) {
             const skin = id.slice(5) as SaveData['skin'];
             if (skin !== 'dragon' && this.world) this.world.dragonCoilLeft = 0;
+            if (skin !== 'robot') {
+                this.world?.stopRobotMagnet();
+                this.magnetFlash = 0;
+            }
+            if (skin !== 'candy') this.world?.finishCandyFlip();
             this.save.skin = skin;
             this.persist();
             return;
@@ -1204,6 +1399,18 @@ export class GameApp extends Component {
         }
     }
 
+    private castRobotMagnet(): void {
+        if (this.phase === 'playing' && !this.settingsOpen && this.save.skin === 'robot') this.world?.castSkill('robot');
+    }
+
+    private castCandyFlip(): void {
+        if (this.phase === 'playing' && !this.settingsOpen && this.save.skin === 'candy' &&
+            this.skinFrames.has('candy') && this.candyMorphFrames.length === 9 && this.candySprinkleFrames.length === 9 &&
+            this.world?.castSkill('candy')) {
+            this.acc = 0;
+        }
+    }
+
     private onKey = (e: EventKeyboard): void => {
         this.tones.resume();
         const k = e.keyCode;
@@ -1239,6 +1446,10 @@ export class GameApp extends Component {
         if (k === KeyCode.SPACE) {
             if (this.save.skin === 'dragon') {
                 this.castDragonCoil();
+            } else if (this.save.skin === 'robot') {
+                this.castRobotMagnet();
+            } else if (this.save.skin === 'candy') {
+                this.castCandyFlip();
             } else if (this.save.skin === 'dufaxing' && this.phase === 'playing' && this.world) {
                 const g = this.grid;
                 const lead = this.movementLead(this.world);
@@ -1330,6 +1541,7 @@ export class GameApp extends Component {
         this.newRecord = false;
         this.newModeRecord = false;
         this.happy = 0;
+        this.magnetFlash = 0;
         this.shake = 0;
         this.fx = new FX();
         this.persist();
@@ -1627,6 +1839,7 @@ export class GameApp extends Component {
         for (const ev of events) {
             if (ev.type === 'eat' && ev.kind && ev.x !== undefined && this.world) {
                 this.fxEat(ev.kind, ev.x, ev.y as number, ev.amount ?? 0);
+                if (ev.magnet) this.magnetFlash = MAGNET_FLASH_SECONDS;
                 this.scoreHot = 0.16;
                 this.happy = 0.28;
                 this.tongueFlick = 0.001;
@@ -1639,6 +1852,7 @@ export class GameApp extends Component {
                 this.scoreHot = 0.16; this.happy = 0.28;
                 this.play('eat');
             } else if (ev.type === 'die') {
+                this.magnetFlash = 0;
                 this.rememberScore();
                 this.phase = 'dying';
                 this.dieLeft = 0.58;
@@ -1646,6 +1860,7 @@ export class GameApp extends Component {
                 this.fxDeath();
                 this.play('die');
             } else if (ev.type === 'win') {
+                this.magnetFlash = 0;
                 this.victory = true;
                 this.rememberScore();
                 this.enterOver();

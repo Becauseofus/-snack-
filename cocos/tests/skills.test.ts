@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SnakeWorld, type Cell } from '../assets/scripts/logic/SnakeWorld';
-import { intervalMs } from '../assets/scripts/logic/config';
+import { CANDY_FLIP_SECONDS, intervalMs } from '../assets/scripts/logic/config';
 import { paintField, snakePolylines } from '../assets/scripts/logic/paint';
 import { FX } from '../assets/scripts/logic/fx';
 
@@ -12,7 +12,7 @@ function world(mode: 'classic' | 'zen' = 'classic') {
 }
 test('skill dispatch, twenty-second cooldown, and new-round reset', () => {
     const w=world();
-    for(const skin of ['classic','robot','candy'] as const) assert.equal(w.castSkill(skin),false);
+    assert.equal(w.castSkill('classic'), false);
     assert.equal(w.castSkill('dufaxing'),true);
     assert.equal(w.spits.length,1);
     assert.equal(w.castSkill('dufaxing'),false);
@@ -28,6 +28,123 @@ test('skill dispatch, twenty-second cooldown, and new-round reset', () => {
     w.tickSkills(10);
     assert.equal(w.spits[0].x,x);
     assert.equal(w.skillCooldowns.dufaxing,cooldown);
+});
+
+test('candy flip trades the old head and tail and preserves food, score, and pending growth', () => {
+    const w = world();
+    const body: Cell[] = [[19, 7], [18, 7], [17, 7], [17, 8], [16, 8]];
+    w.snake = body.slice();
+    w.pendingGrow = 1;
+    w.score = 30;
+    assert.equal(w.motion().fatal, true);
+    assert.equal(w.castSkill('candy'), true);
+    assert.equal(w.castSkill('candy'), false);
+    w.tickSkills(CANDY_FLIP_SECONDS - 0.01);
+    assert.deepEqual(w.step(), []);
+    assert.deepEqual(w.snake, body);
+    w.tickSkills(0.01);
+    assert.deepEqual(w.snake, body.slice().reverse());
+    assert.deepEqual(w.direction, [-1, 0]);
+    assert.deepEqual(w.berry, [0, 0]);
+    assert.equal(w.score, 30);
+    assert.equal(w.pendingGrow, 1);
+    assert.deepEqual(w.step(), []);
+    assert.deepEqual(w.snake[0], [15, 8]);
+    assert.equal(w.snake.length, body.length + 1);
+    w.tickSkills(30 - CANDY_FLIP_SECONDS - 0.01);
+    assert.equal(w.castSkill('candy'), false);
+    w.tickSkills(0.01);
+    assert.equal(w.castSkill('candy'), true);
+    w.reset();
+    assert.equal(w.candyFlipLeft, 0);
+    assert.equal(w.castSkill('candy'), true);
+});
+
+test('candy flip accepts a buffered turn away from the wall at the old tail', () => {
+    const w = world();
+    w.snake = [[3, 7], [2, 7], [1, 7], [0, 7]];
+    assert.equal(w.turn(0, -1), true);
+    assert.equal(w.castSkill('candy'), true);
+    assert.deepEqual(w.queue, []);
+    assert.equal(w.turn(1, 0), false);
+    assert.equal(w.turn(0, 1), true);
+    assert.equal(w.turn(1, 0), true);
+    w.tickSkills(CANDY_FLIP_SECONDS);
+    assert.deepEqual(w.direction, [0, 1]);
+    w.step();
+    assert.deepEqual(w.snake[0], [0, 8]);
+    assert.deepEqual(w.direction, [1, 0]);
+});
+
+test('candy flip finds the outward turn direction across a zen wrap seam', () => {
+    const w = world('zen');
+    w.snake = [[17, 7], [18, 7], [19, 7], [0, 7]];
+    w.direction = [-1, 0];
+    assert.equal(w.castSkill('candy'), true);
+    w.tickSkills(CANDY_FLIP_SECONDS);
+    assert.deepEqual(w.direction, [1, 0]);
+    w.step();
+    assert.deepEqual(w.snake[0], [1, 7]);
+});
+
+test('robot magnet pulls fruit within four cells and applies normal score and growth once', () => {
+    const w = world();
+    const [x, y] = w.snake[0];
+    w.berry = [x, y - 4];
+    w.special = { x: x + 4, y: y + 1, kind: 'star', ttl: 9 };
+    assert.equal(w.castSkill('robot'), true);
+    assert.deepEqual(w.tickSkills(0.01), []);
+    assert.deepEqual(w.magnetPulls.map(pull => pull.kind), ['berry']);
+    assert.deepEqual(w.magnetFruitPosition(w.magnetPulls[0], [x, y], 0), [x, y - 4]);
+    assert.notEqual(w.magnetFruitPosition(w.magnetPulls[0], [x, y], 0.5)[0], x);
+    assert.deepEqual(w.tickSkills(0.28).map(e => [e.kind, e.amount, e.magnet]), [['berry', 10, true]]);
+    assert.equal(w.pendingGrow, 1);
+    assert.deepEqual(w.tickSkills(0.28), []);
+    w.step();
+    w.berry = [0, 0];
+    w.tickSkills(0.01);
+    assert.ok(w.magnetPulls.some(pull => pull.kind === 'star'));
+    assert.ok(w.tickSkills(0.28).some(e => e.kind === 'star' && e.amount === 30));
+    assert.equal(w.pendingGrow, 2);
+});
+
+test('robot magnet expires at thirty seconds and then cools down for thirty seconds', () => {
+    const w = world();
+    assert.equal(w.castSkill('robot'), true);
+    for (let frame = 0; frame < 1799; frame++) w.tickSkills(1 / 60);
+    assert.ok(w.robotMagnetLeft > 0);
+    assert.equal(w.castSkill('robot'), false);
+    w.tickSkills(1 / 60);
+    assert.equal(w.robotMagnetLeft, 0);
+    assert.ok(Math.abs(w.skillCooldowns.robot! - 30) < 1e-9);
+    w.tickSkills(29.99);
+    assert.equal(w.castSkill('robot'), false);
+    w.tickSkills(0.01);
+    assert.equal(w.castSkill('robot'), true);
+    w.reset();
+    assert.equal(w.robotMagnetLeft, 0);
+    assert.equal(w.castSkill('robot'), true);
+});
+
+test('robot magnet handles a wrap and releases fruit when the skin changes', () => {
+    const w = world('zen');
+    w.snake = [[19, 7], [18, 7], [17, 7]];
+    w.berry = [0, 7];
+    w.castSkill('robot');
+    w.tickSkills(0.01);
+    assert.equal(w.magnetPulls.length, 1);
+    w.stopRobotMagnet();
+    assert.deepEqual(w.berry, [0, 7]);
+    assert.deepEqual(w.magnetPulls, []);
+    assert.equal(w.skillCooldowns.robot, 30);
+    w.tickSkills(30);
+    assert.equal(w.castSkill('robot'), true);
+    w.tickSkills(0.01);
+    // Entering the berry's original grid cell while it is in flight still scores just once.
+    assert.deepEqual(w.step().map(e => e.amount), [10]);
+    w.berry = [10, 0];
+    assert.deepEqual(w.tickSkills(0.3), []);
+    assert.equal(w.score, 10);
 });
 test('dragon coil lasts seven seconds and preserves turns, growth and challenge speed', () => {
     const coiled = new SnakeWorld(40, 14, 'challenge', undefined, false);

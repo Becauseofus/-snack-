@@ -15,6 +15,9 @@ import {
     MODE_NAME,
     MODES,
     MUTED,
+    ROBOT_MAGNET_RANGE,
+    ROBOT_MAGNET_SECONDS,
+    SKIN_SKILLS,
     TEXT,
     fitGrid,
     type DisplaySave,
@@ -456,7 +459,10 @@ function helpTab(labels: LabelSpec[], buttons: ButtonSpec[], m: UiModel, c: Ctx)
     let y = c.y;
     for (let i = 0; i < HELP_ROWS.length && i < rows; i++) {
         const [key, description] = HELP_ROWS[i];
-        const val = key === '空格' && m.skin === 'dragon' ? '盘身 7 秒，龙身可吃球，冷却 30 秒' : description;
+        let val = description;
+        if (key === '空格' && m.skin === 'dragon') val = '盘身 7 秒，龙身可吃球，冷却 30 秒';
+        if (key === '空格' && m.skin === 'robot') val = `磁吸 ${ROBOT_MAGNET_SECONDS} 秒，吸取 ${ROBOT_MAGNET_RANGE} 格内果实，结束后冷却 ${SKIN_SKILLS.robot!.cooldown} 秒`;
+        if (key === '空格' && m.skin === 'candy') val = `交换蛇头和蛇尾，冷却 ${SKIN_SKILLS.candy!.cooldown} 秒`;
         const isFood = key === '浆果 +10' || key === '时砂 慢动作' || key === '吐痰 · 20秒';
         const modeIndex = ['经典', '禅意', '挑战'].indexOf(key);
         const isMode = modeIndex >= 0;
@@ -666,6 +672,12 @@ export function layoutChrome(W: number, H: number, ui: UiModel, clock = 0): Chro
         button(buttons, 'pad-right', '右', px + size + gap, py, size, size, { parent: 'field' });
         if (ui.skin === 'dragon' && ui.phase === 'playing' && !ui.settingsOpen) {
             button(buttons, 'dragon-coil', '盘身', 54, py, 76, size, { parent: 'field' });
+        }
+        if (ui.skin === 'robot' && ui.phase === 'playing' && !ui.settingsOpen) {
+            button(buttons, 'robot-magnet', '磁吸', 54, py, 76, size, { parent: 'field' });
+        }
+        if (ui.skin === 'candy' && ui.phase === 'playing' && !ui.settingsOpen) {
+            button(buttons, 'candy-flip', '翻身', 54, py, 76, size, { parent: 'field' });
         }
     }
 
